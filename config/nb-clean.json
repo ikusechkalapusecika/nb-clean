@@ -1,0 +1,4 @@
+{
+  "drop_keys": ["outputs", "execution_count"],
+  "strip_widget_state": true
+}
