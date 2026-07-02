@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: nb-clean [--write|--check] [--dry-run] [--config FILE] [--quiet] PATH...
+
+Remove stored outputs from Jupyter notebooks using config/nb-clean.json.
+USAGE
+}
+
+if [[ "${1:-}" == '-h' || "${1:-}" == '--help' ]]; then
+  usage
+  exit 0
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  printf 'nb-clean: python3 is required\n' >&2
+  exit 127
+fi
+
+python3 - "$@" <<'PY'
+import argparse
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+DEFAULT_DROP_KEYS = ('outputs', 'execution_count')
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog='nb-clean', add_help=False)
+    parser.add_argument('--write', action='store_true')
+    parser.add_argument('--check', action='store_true')
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--config', default='config/nb-clean.json')
+    parser.add_argument('--quiet', action='store_true')
+    parser.add_argument('-h', '--help', action='store_true')
+    parser.add_argument('paths', nargs='*')
+    return parser.parse_args(argv)
+
+
+def load_policy(path):
+    policy = {'drop_keys': list(DEFAULT_DROP_KEYS), 'strip_widget_state': True}
+    config_path = Path(path)
+    if config_path.is_file():
+        raw = json.loads(config_path.read_text(encoding='utf-8'))
+        if not isinstance(raw, dict):
+            raise ValueError('policy must be a JSON object')
+        keys = raw.get('drop_keys', policy['drop_keys'])
+        if not isinstance(keys, list) or not all(isinstance(k, str) and k for k in keys):
+            raise ValueError('drop_keys must be a list of non-empty strings')
+        policy['drop_keys'] = keys
+        policy['strip_widget_state'] = bool(raw.get('strip_widget_state', True))
+    return policy
+
+
+def iter_notebooks(paths):
+    for raw in paths:
+        path = Path(raw)
+        if path.is_dir():
+            for child in sorted(path.rglob('*.ipynb')):
+                if child.name.startswith('.'):
+                    continue
+                yield child
+        elif path.is_file():
+            yield path
+        else:
+            raise FileNotFoundError(raw)
+
+
+def clean_cell(cell, policy):
+    if cell.get('cell_type') != 'code':
+        return False
+    changed = False
+    for key in policy['drop_keys']:
+        if key in cell:
+            del cell[key]
+            changed = True
+    metadata = cell.get('metadata')
+    if policy['strip_widget_state'] and isinstance(metadata, dict) and 'widgets' in metadata:
+        del metadata['widgets']
+        changed = True
+    return changed
+
+
+def clean_notebook(path, policy):
+    data = json.loads(path.read_text(encoding='utf-8'))
+    cells = data.get('cells')
+    if not isinstance(cells, list):
+        raise ValueError(f'{path}: missing cells list')
+    changed = False
+    for cell in cells:
+        if isinstance(cell, dict) and clean_cell(cell, policy):
+            changed = True
+    if not changed:
+        return False
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle, indent=1, ensure_ascii=False)
+            handle.write('\n')
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    return True
+
+
+def notebook_changed(path, policy):
+    data = json.loads(path.read_text(encoding='utf-8'))
+    cells = data.get('cells')
+    if not isinstance(cells, list):
+        raise ValueError('missing cells list')
+    return any(cell_needs_clean(cell, policy) for cell in cells if isinstance(cell, dict))
+
+
+def cell_needs_clean(cell, policy):
+    if cell.get('cell_type') != 'code':
+        return False
+    if any(key in cell for key in policy['drop_keys']):
+        return True
+    metadata = cell.get('metadata')
+    return bool(policy['strip_widget_state'] and isinstance(metadata, dict) and 'widgets' in metadata)
+
+
+def main(argv):
+    args = parse_args(argv)
+    if args.help:
+        return 0
+    if args.write and args.check:
+        print('nb-clean: --write and --check are mutually exclusive', file=sys.stderr)
+        return 2
+    if not args.paths:
+        print('nb-clean: at least one path is required', file=sys.stderr)
+        return 2
+    try:
+        policy = load_policy(args.config)
+        notebooks = list(iter_notebooks(args.paths))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f'nb-clean: {exc}', file=sys.stderr)
+        return 2
+
+    would_change = 0
+    for notebook in notebooks:
+        try:
+            changed = clean_notebook(notebook, policy) if args.write else notebook_changed(notebook, policy)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f'nb-clean: {notebook}: {exc}', file=sys.stderr)
+            return 2
+        if changed:
+            would_change += 1
+            if not args.quiet:
+                suffix = 'cleaned' if args.write else 'would clean'
+                print(f'{notebook}: {suffix}')
+        elif not args.quiet:
+            print(f'{notebook}: clean')
+    if args.check and would_change:
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
+PY
